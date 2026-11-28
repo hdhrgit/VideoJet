@@ -61,6 +61,15 @@
 #include <stdio.h>
 #endif
 #include "vj_alloc.h"
+#if defined(ESP_PLATFORM)
+#include "sdkconfig.h"
+#endif
+#if defined(ESP_PLATFORM) && defined(CONFIG_VJ_PIE)
+#include "vj_db_pie.h"
+#define VJ_PIE 1
+#else
+#define VJ_PIE 0
+#endif
 #ifdef VJ_DEBLOCK_WORKER
 #include "vj_worker.h"
 #endif
@@ -2210,6 +2219,246 @@ void GetEdgeThresholds(
 
 }
 
+#if VJ_PIE
+/* Byte b in each of a word's four bytes */
+#define VJ_BYTES4(b) ((u32)(u8)(b) * 0x01010101U)
+
+/*------------------------------------------------------------------------------
+
+    Function: PieLumaPar
+
+        Functional description:
+            The kernel parameters of one luma edge in four 4-pixel parts of
+            bS b[0..3] (lanes 4 i .. 4 i + 3 take part i). Returns 0 when the
+            kernel cannot filter it (bS 4 on some parts only, alpha above
+            127) or there is nothing to filter, else 1 for the normal filter
+            and 4 for bS 4 (an intra macroblock's edge).
+
+------------------------------------------------------------------------------*/
+static inline __attribute__((always_inline)) u32 PieLumaPar(vj_db_par_t *par,
+  const u32 *b, const edgeThreshold_t *thresholds)
+{
+    u32 *w = (u32*)par;
+    u32 i;
+
+    if (!(b[0] | b[1] | b[2] | b[3]) || thresholds->alpha > 127)
+        return 0;
+    par->alpha = (u8)thresholds->alpha;
+    par->beta = (u8)thresholds->beta;
+    if (b[0] == 4 && b[1] == 4 && b[2] == 4 && b[3] == 4)
+    {
+        /* an intra macroblock's edge */
+        w[8] = w[9] = w[10] = w[11] = 0xFFFFFFFFU;
+        par->alpha4 = (u8)((thresholds->alpha >> 2) + 2);
+        return 4;
+    }
+    if (b[0] > 3 || b[1] > 3 || b[2] > 3 || b[3] > 3)
+        return 0;
+    for (i = 0; i < 4; i++)
+    {
+        w[i] = b[i] ? VJ_BYTES4(thresholds->tc0[b[i] - 1]) : 0;
+        w[4 + i] = b[i] ? VJ_BYTES4(-(i32)thresholds->tc0[b[i] - 1]) : 0;
+        w[8 + i] = b[i] ? 0xFFFFFFFFU : 0;
+    }
+    return 1;
+}
+
+/*------------------------------------------------------------------------------
+
+    Function: PieChromaPar
+
+        Functional description:
+            The same for one edge of both chroma planes in four 2-pixel parts
+            (lanes 2 i, 2 i + 1 and 8 + 2 i, 8 + 2 i + 1 take part i). Returns
+            0 when alpha is above 127 or there is nothing to filter, else 1
+            for the normal filter and 4 for bS 4 (then the whole edge, an
+            intra macroblock's, as FilterChroma has it).
+
+------------------------------------------------------------------------------*/
+static inline __attribute__((always_inline)) u32 PieChromaPar(
+  vj_db_par_t *par, const u32 *b, const edgeThreshold_t *thresholds)
+{
+    u32 *w = (u32*)par;
+    u32 i;
+
+    if (!(b[0] | b[1] | b[2] | b[3]) || thresholds->alpha > 127)
+        return 0;
+    par->alpha = (u8)thresholds->alpha;
+    par->beta = (u8)thresholds->beta;
+    if (b[0] == 4)
+    {
+        w[8] = w[9] = w[10] = w[11] = 0xFFFFFFFFU;
+        return 4;
+    }
+    for (i = 0; i < 4; i++)
+    {
+        u32 t = b[i] ? (u32)thresholds->tc0[b[i] - 1] + 1 : 0;
+
+        par->tc0[2 * i] = par->tc0[2 * i + 1] = par->tc0[8 + 2 * i] =
+            par->tc0[8 + 2 * i + 1] = (i8)t;
+        par->ntc0[2 * i] = par->ntc0[2 * i + 1] = par->ntc0[8 + 2 * i] =
+            par->ntc0[8 + 2 * i + 1] = (i8)-(i32)t;
+        par->en[2 * i] = par->en[2 * i + 1] = par->en[8 + 2 * i] =
+            par->en[8 + 2 * i + 1] = b[i] ? 0xFF : 0;
+    }
+    return 1;
+}
+
+/*------------------------------------------------------------------------------
+
+    Function: PieVerOk
+
+        Functional description:
+            Whether the kernels can filter a vertical edge of parts with bS
+            b[0..3]: alpha at most 127 and bS 4 on all parts or none.
+
+------------------------------------------------------------------------------*/
+static inline __attribute__((always_inline)) u32 PieVerOk(const u32 *b,
+  const edgeThreshold_t *thresholds)
+{
+    u32 n4 = (b[0] == 4) + (b[1] == 4) + (b[2] == 4) + (b[3] == 4);
+
+    return thresholds->alpha <= 127 && (n4 == 0 || n4 == 4);
+}
+
+/*------------------------------------------------------------------------------
+
+    Function: PieVerLuma
+
+        Functional description:
+            The four vertical luma edges of the macroblock at data, all 16
+            rows, left to right: columns -8 .. 15 transposed into t (row 8 +
+            x is column x), each edge filtered there by the horizontal
+            kernels, then back. b[e][0..3] are the bS of edge e from the top.
+            Returns 0, having changed nothing, when the kernels cannot filter
+            every edge (the caller filters them all in C), and when no edge
+            has a bS.
+
+------------------------------------------------------------------------------*/
+static inline __attribute__((always_inline)) u32 PieVerLuma(u8 *data,
+  u32 (*b)[4], edgeThreshold_t *thresholds, u32 width)
+{
+    vj_db_par_t par;
+    u8 t[384] __attribute__((aligned(16)));
+    u8 *hi = data + 8 * width;
+    u32 e, k, on = 0;
+
+    if ((uintptr_t)data & 7)
+        return 0;
+    for (e = 0; e < 4; e++)
+        if (b[e][0] | b[e][1] | b[e][2] | b[e][3])
+        {
+            if (!PieVerOk(b[e], thresholds + (e ? INNER : LEFT)))
+                return 0;
+            on |= 1U << e;
+        }
+    if (!on)
+        return 0;
+    /* the left macroblock's columns only when the left edge is filtered:
+     * the inner edges read columns 1 .. 14 */
+    if (on & 1)
+        vj_pie_db_tr_in(data - 8, hi - 8, (i32)width, t);
+    vj_pie_db_tr_in(data, hi, (i32)width, t + 128);
+    vj_pie_db_tr_in(data + 8, hi + 8, (i32)width, t + 256);
+    for (e = 0; e < 4; e++)
+        if (on & (1U << e))
+        {
+            k = PieLumaPar(&par, b[e], thresholds + (e ? INNER : LEFT));
+            (k == 4 ? vj_pie_db_luma_h4 : vj_pie_db_luma_h)(t + 16 * (8 + 4 * e),
+                16, &par);
+        }
+    if (on & 1)
+        vj_pie_db_tr_out(t, data - 8, hi - 8, (i32)width);
+    vj_pie_db_tr_out(t + 128, data, hi, (i32)width);
+    vj_pie_db_tr_out(t + 256, data + 8, hi + 8, (i32)width);
+    return 1;
+}
+
+/*------------------------------------------------------------------------------
+
+    Function: PieVerChroma
+
+        Functional description:
+            The two vertical edges of both chroma planes of the macroblock
+            (all 8 rows of each) the same way: columns -8 .. 7, Cb's rows in
+            lanes 0..7 and Cr's in 8..15.
+
+------------------------------------------------------------------------------*/
+static inline __attribute__((always_inline)) u32 PieVerChroma(u8 *cb, u8 *cr,
+  u32 (*b)[4], edgeThreshold_t *thresholds, u32 width)
+{
+    vj_db_par_t par;
+    u8 t[256] __attribute__((aligned(16)));
+    u32 e, k, on = 0;
+
+    if (((uintptr_t)cb | (uintptr_t)cr) & 7)
+        return 0;
+    for (e = 0; e < 2; e++)
+        if (b[e][0] | b[e][1] | b[e][2] | b[e][3])
+        {
+            if (!PieVerOk(b[e], thresholds + (e ? INNER : LEFT)))
+                return 0;
+            on |= 1U << e;
+        }
+    if (!on)
+        return 0;
+    if (on & 1)
+        vj_pie_db_tr_in(cb - 8, cr - 8, (i32)width, t);
+    vj_pie_db_tr_in(cb, cr, (i32)width, t + 128);
+    for (e = 0; e < 2; e++)
+        if (on & (1U << e))
+        {
+            u8 *q0 = t + 16 * (8 + 4 * e);
+
+            k = PieChromaPar(&par, b[e], thresholds + (e ? INNER : LEFT));
+            (k == 4 ? vj_pie_db_chroma_h4 : vj_pie_db_chroma_h)(q0, q0 + 8, 16,
+                &par);
+        }
+    if (on & 1)
+        vj_pie_db_tr_out(t, cb - 8, cr - 8, (i32)width);
+    vj_pie_db_tr_out(t + 128, cb, cr, (i32)width);
+    return 1;
+}
+
+/*------------------------------------------------------------------------------
+
+    Function: PieHorLuma, PieHorChroma
+
+        Functional description:
+            The horizontal edge of bS[0..3].top in PIE, luma at data
+            (16-aligned) or both chroma planes at cb, cr (8-aligned).
+            Return 0 when the kernel cannot.
+
+------------------------------------------------------------------------------*/
+static inline __attribute__((always_inline)) u32 PieHorLuma(u8 *data,
+  const bS_t *bS, const edgeThreshold_t *thresholds, u32 width)
+{
+    vj_db_par_t par;
+    u32 b[4] = { bS[0].top, bS[1].top, bS[2].top, bS[3].top };
+    u32 k;
+
+    if (((uintptr_t)data & 15) || !(k = PieLumaPar(&par, b, thresholds)))
+        return 0;
+    (k == 4 ? vj_pie_db_luma_h4 : vj_pie_db_luma_h)(data, (i32)width, &par);
+    return 1;
+}
+
+static inline __attribute__((always_inline)) u32 PieHorChroma(u8 *cb, u8 *cr,
+  const bS_t *bS, const edgeThreshold_t *thresholds, u32 width)
+{
+    vj_db_par_t par;
+    u32 b[4] = { bS[0].top, bS[1].top, bS[2].top, bS[3].top };
+    u32 k;
+
+    if ((((uintptr_t)cb | (uintptr_t)cr) & 7) ||
+        !(k = PieChromaPar(&par, b, thresholds)))
+        return 0;
+    (k == 4 ? vj_pie_db_chroma_h4 : vj_pie_db_chroma_h)(cb, cr, (i32)width,
+        &par);
+    return 1;
+}
+#endif
+
 /*------------------------------------------------------------------------------
 
     Function: FilterLuma
@@ -2243,10 +2492,32 @@ void FilterLuma(
 
     offset  = TOP;
 
+#if VJ_PIE
+    /* the vertical edges first, each over the whole height, left to right,
+     * then the horizontal ones, top to bottom: the standard's order, which
+     * the loop below interleaves by block rows (a vertical edge's filtering
+     * of a row reads and writes that row alone, and a horizontal edge reads
+     * only the block rows above and below it) */
+    {
+        u32 b[4][4], e, k;
+
+        for (e = 0; e < 4; e++)
+            for (k = 0; k < 4; k++)
+                b[e][k] = bS[4 * k + e].left;
+        if (!PieVerLuma(data, b, thresholds, width))
+            for (e = 0; e < 4; e++)
+                for (k = 0; k < 4; k++)
+                    if (b[e][k])
+                        FilterVerLumaEdge(data + 4 * e + 4 * k * width,
+                            b[e][k], thresholds + (e ? INNER : LEFT), width);
+    }
+#endif
+
     /* loop block rows, perform filtering for all vertical edges of the block
      * row first, then filter each horizontal edge of the row */
     for (vblock = 4; vblock--;)
     {
+#if !VJ_PIE
         /* only perform filtering if bS is non-zero, first of the four
          * FilterVerLumaEdge handles the left edge of the macroblock, others
          * filter inner edges */
@@ -2258,11 +2529,17 @@ void FilterLuma(
             FilterVerLumaEdge(ptr+8, tmp[2].left, thresholds + INNER, width);
         if (tmp[3].left)
             FilterVerLumaEdge(ptr+12, tmp[3].left, thresholds + INNER, width);
+#endif
 
         /* if bS is equal for all horizontal edges of the row -> perform
          * filtering with FilterHorLuma, otherwise use FilterHorLumaEdge for
          * each edge separately. offset variable indicates top macroblock edge
          * on the first loop round, inner edge for the other rounds */
+#if VJ_PIE
+        if (PieHorLuma(ptr, tmp, thresholds + offset, width))
+            ;
+        else
+#endif
         if (tmp[0].top == tmp[1].top && tmp[1].top == tmp[2].top &&
             tmp[2].top == tmp[3].top)
         {
@@ -2324,10 +2601,34 @@ void FilterChroma(
     tmp = bS;
     offset = TOP;
 
+#if VJ_PIE
+    /* the vertical edges first, over all 8 rows, as in FilterLuma. Chroma
+     * rows 2 k, 2 k + 1 take the bS of luma block row k; edge e (x = 4 e)
+     * that of luma column 2 e */
+    {
+        u32 b[2][4], e, k;
+
+        for (e = 0; e < 2; e++)
+            for (k = 0; k < 4; k++)
+                b[e][k] = bS[4 * k + 2 * e].left;
+        if (!PieVerChroma(dataCb, dataCr, b, thresholds, width))
+            for (e = 0; e < 2; e++)
+                for (k = 0; k < 4; k++)
+                    if (b[e][k])
+                    {
+                        FilterVerChromaEdge(dataCb + 4 * e + 2 * k * width,
+                            b[e][k], thresholds + (e ? INNER : LEFT), width);
+                        FilterVerChromaEdge(dataCr + 4 * e + 2 * k * width,
+                            b[e][k], thresholds + (e ? INNER : LEFT), width);
+                    }
+    }
+#endif
+
     /* loop block rows, perform filtering for all vertical edges of the block
      * row first, then filter each horizontal edge of the row */
     for (vblock = 0; vblock < 2; vblock++)
     {
+#if !VJ_PIE
         /* only perform filtering if bS is non-zero, first two of the four
          * FilterVerChromaEdge calls handle the left edge of the macroblock,
          * others filter the inner edge. Note that as chroma uses bS values
@@ -2359,11 +2660,17 @@ void FilterChroma(
             FilterVerChromaEdge(dataCr+2*width+4, tmp[6].left,
                 thresholds + INNER, width);
         }
+#endif
 
         /* if bS is equal for all horizontal edges of the row -> perform
          * filtering with FilterHorChroma, otherwise use FilterHorChromaEdge
          * for each edge separately. offset variable indicates top macroblock
          * edge on the first loop round, inner edge for the second */
+#if VJ_PIE
+        if (PieHorChroma(dataCb, dataCr, tmp, thresholds + offset, width))
+            ;
+        else
+#endif
         if (tmp[0].top == tmp[1].top && tmp[1].top == tmp[2].top &&
             tmp[2].top == tmp[3].top)
         {
