@@ -351,6 +351,7 @@ u32 h264bsdActivateParamSets(storage_t *pStorage, u32 ppsId, u32 isIdr)
 
         FREE(pStorage->mb);
         FREE(pStorage->vjRec);
+        FREE(pStorage->vjIlRows);
         FREE(pStorage->sliceGroupMap);
         FREE(pStorage->vjNbr);
 
@@ -370,6 +371,11 @@ u32 h264bsdActivateParamSets(storage_t *pStorage, u32 ppsId, u32 isIdr)
             pStorage->picSizeInMbs * sizeof(deblockRec_t));
 #endif
         ALLOCATE(pStorage->sliceGroupMap, pStorage->picSizeInMbs, u32);
+#ifndef VJ_DEBLOCK_WORKER
+        /* the in-loop deblock's rows: without them it just stays off */
+        pStorage->vjIlRows = vj_alloc_psram(
+            pStorage->activeSps->picWidthInMbs * 32 + 4);
+#endif
         if (pStorage->mb == NULL || pStorage->vjRec == NULL ||
             pStorage->sliceGroupMap == NULL
 #ifdef VJ_PARSE_PIPELINE

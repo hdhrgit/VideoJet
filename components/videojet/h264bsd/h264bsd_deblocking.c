@@ -971,6 +971,24 @@ static inline __attribute__((always_inline)) void FilterMbRows(
           from macroblock structures of the filtered macroblock, macroblock
           above and macroblock on the left of the filtered one.
 
+          In-loop deblock: without a worker the decoder also calls it for
+          each macroblock m right after decoding it (storage_t vjIlOn),
+          while its pixels are still in the data cache. Filtering m modifies
+          pixels of m, m - 1 and m - W (W the width in macroblocks), which
+          later macroblocks read unfiltered in two places only: intra
+          prediction (m + 1 reads the right column of m and the bottom-right
+          pixel of m - W; the row below reads the bottom rows), which then
+          reads copies saved before m was filtered (image_t vjIlRows,
+          h264bsdGetNeighbourPels), and concealment. It runs only in a P
+          slice that starts the picture and is the only slice of its access
+          unit (one slice group, no redundant slices, reference 0 present),
+          so concealment conceals P macroblocks from reference 0 and reads
+          none of this picture. After an error in that slice every
+          macroblock it filtered is damaged and rewritten whole, and the
+          pass at the end filters the picture from macroblock 0 again.
+          Inter prediction reads other pictures. The filtering itself is
+          the pass's, in its raster order, on the same records.
+
         Inputs:
           image         pointer to image to be filtered
           mb            pointer to macroblock data structure of the top-left
@@ -981,8 +999,11 @@ static inline __attribute__((always_inline)) void FilterMbRows(
           rec           deblock records of the picture's macroblocks
           recValid      HANTRO_TRUE if the records were made at decode time
                         and still hold, otherwise they are made here
-          rowFrom       first macroblock row to filter: the rows before it
-                        were filtered already (deblock worker)
+          mbFrom        first macroblock to filter (raster order): those
+                        before it were filtered already (deblock worker,
+                        in-loop deblock)
+          mbTo          end of the range: the picture size, or the next
+                        macroblock for the in-loop deblock
 
         Outputs:
           image         filtered image stored here
@@ -994,7 +1015,7 @@ static inline __attribute__((always_inline)) void FilterMbRows(
 void h264bsdFilterPicture(
   image_t *image,
   mbStorage_t *mb, u32 picSliceBase,
-  u8 *changed, deblockRec_t *rec, u32 recValid, u32 rowFrom)
+  u8 *changed, deblockRec_t *rec, u32 recValid, u32 mbFrom, u32 mbTo)
 {
 
 /* Code */
@@ -1007,7 +1028,7 @@ void h264bsdFilterPicture(
     ASSERT(image->height);
 
     FilterMbRows(image, mb, picSliceBase, changed, rec, recValid,
-        rowFrom * image->width, image->width * image->height, NULL, NULL);
+        mbFrom, mbTo, NULL, NULL);
 
 }
 

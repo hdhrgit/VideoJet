@@ -143,6 +143,8 @@ u32 h264bsdConceal(storage_t *pStorage, image_t *currImage, u32 sliceType)
 
     /* concealment rewrites storage the deblock records were made from */
     pStorage->vjRecNext = VJ_REC_OFF;
+    pStorage->vjIlOn = HANTRO_FALSE;
+    currImage->vjIlRows = NULL;
 #ifdef VJ_DEBLOCK_WORKER
     /* the worker leaves the picture: what it filtered lies before the
      * concealed MBs (see h264bsd_deblocking.c) */

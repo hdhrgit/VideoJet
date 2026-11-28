@@ -135,6 +135,18 @@ typedef struct storage
     dbw_t *vjDbw;
     u32 vjDbwRowEnd;
 
+    /* in-loop deblock (no worker): while vjIlOn, each macroblock is filtered
+     * right after it is decoded, while its pixels are in the data cache,
+     * once the pixels intra prediction will read are saved unfiltered
+     * (vjIlRows: PSRAM, (16 + 8 + 8) per MB column + 4; vjIlLeft: the left
+     * MB's right column and the corners). vjIlNext is the first MB not
+     * filtered, where the pass at the end of the picture resumes. See
+     * h264bsdFilterPicture */
+    u32 vjIlOn;
+    u32 vjIlNext;
+    u8 *vjIlRows;
+    u8 vjIlLeft[36];
+
     /* flag to store noOutputReordering flag set by the application */
     u32 noReordering;
 

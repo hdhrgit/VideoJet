@@ -75,7 +75,7 @@ void h264bsdDeblockRecordSkip(mbStorage_t *mb, deblockRec_t *rec,
 void h264bsdFilterPicture(
   image_t *image,
   mbStorage_t *mb, u32 picSliceBase,
-  u8 *changed, deblockRec_t *rec, u32 recValid, u32 rowFrom);
+  u8 *changed, deblockRec_t *rec, u32 recValid, u32 mbFrom, u32 mbTo);
 
 #ifdef VJ_DEBLOCK_WORKER
 dbw_t *h264bsdDbwCreate(void);

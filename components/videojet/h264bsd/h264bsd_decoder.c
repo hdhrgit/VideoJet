@@ -161,6 +161,27 @@ u32 h264bsdInit(storage_t *pStorage, u32 noOutputReordering)
 
 ------------------------------------------------------------------------------*/
 
+#ifndef VJ_DEBLOCK_WORKER
+/* Whether the n bytes at p (what follows a slice NAL in the access unit)
+ * hold another slice NAL: the in-loop deblock is for pictures whose slice is
+ * the only one (see h264bsdFilterPicture) */
+static u32 VjMoreSlices(const u8 *p, u32 n)
+{
+    u32 i;
+
+    for (i = 0; i + 3 < n; i++)
+        if (!p[i] && !p[i + 1] && p[i + 2] == 1)
+        {
+            u32 t = p[i + 3] & 0x1F;
+
+            if (t == 1 || t == 5)
+                return HANTRO_TRUE;
+            i += 2;
+        }
+    return HANTRO_FALSE;
+}
+#endif
+
 static u32 DecodeNal(storage_t *pStorage, u8 *byteStrm, u32 len, u32 picId,
     u32 *readBytes)
 {
@@ -344,6 +365,7 @@ static u32 DecodeNal(storage_t *pStorage, u8 *byteStrm, u32 len, u32 picId,
                 {
                     pStorage->numConcealedMbs = 0;
                     pStorage->vjRecNext = 0;
+                    pStorage->vjIlNext = 0;
                     pStorage->currentPicId    = picId;
 
                     tmp = h264bsdCheckPpsId(&strm, &ppsId);
@@ -488,9 +510,32 @@ static u32 DecodeNal(storage_t *pStorage, u8 *byteStrm, u32 len, u32 picId,
                     pStorage->sliceHeader->firstMbInSlice,
                     IS_P_SLICE(pStorage->sliceHeader->sliceType),
                     pStorage->vjRecNext);
+#else
+                /* in-loop deblock: a P slice that starts the picture and is
+                 * its only one (see h264bsdFilterPicture) */
+                pStorage->vjIlOn = pStorage->vjIlRows &&
+                    IS_P_SLICE(pStorage->sliceHeader->sliceType) &&
+                    pStorage->sliceHeader->firstMbInSlice == 0 &&
+                    pStorage->vjRecNext == 0 &&
+                    pStorage->sliceHeader->disableDeblockingFilterIdc != 1 &&
+                    pStorage->activePps->numSliceGroups == 1 &&
+                    !pStorage->activePps->redundantPicCntPresentFlag &&
+                    h264bsdGetRefPicData(pStorage->dpb, 0) &&
+                    !VjMoreSlices(byteStrm + *readBytes, len - *readBytes);
+                pStorage->currImage->vjIlRows =
+                    pStorage->vjIlOn ? pStorage->vjIlRows : NULL;
+                pStorage->currImage->vjIlLeft = pStorage->vjIlLeft;
 #endif
                 tmp = h264bsdDecodeSliceData(&strm, pStorage,
                     pStorage->currImage, pStorage->sliceHeader);
+#ifndef VJ_DEBLOCK_WORKER
+                /* every pixel the in-loop deblock modified is in a damaged
+                 * macroblock now: the pass at the end filters them all */
+                if (tmp != HANTRO_OK && pStorage->vjIlOn)
+                    pStorage->vjIlNext = 0;
+                pStorage->vjIlOn = HANTRO_FALSE;
+                pStorage->currImage->vjIlRows = NULL;
+#endif
                 if (tmp != HANTRO_OK)
                 {
                     EPRINT("SLICE_DATA");
@@ -545,11 +590,13 @@ static u32 DecodeNal(storage_t *pStorage, u8 *byteStrm, u32 len, u32 picId,
 #ifdef VJ_DEBLOCK_WORKER
             /* the rows the worker filtered stay filtered (a picture that left
              * raster order, concealment, or an error that rewrote the rest) */
-            h264bsdDbwResume(pStorage->vjDbw)
+            h264bsdDbwResume(pStorage->vjDbw) * pStorage->currImage->width,
 #else
-            0
+            /* and the macroblocks the in-loop deblock filtered */
+            pStorage->vjIlNext,
 #endif
-            );
+            pStorage->picSizeInMbs);
+        pStorage->vjIlNext = 0;
 #ifdef VJ_DEBLOCK_WORKER
         pStorage->vjDbwRowEnd = 0;
 #endif
@@ -668,6 +715,7 @@ void h264bsdShutdown(storage_t *pStorage)
     FREE(pStorage->vjNbr);
     FREE(pStorage->mb);
     FREE(pStorage->vjRec);
+    FREE(pStorage->vjIlRows);
     FREE(pStorage->sliceGroupMap);
 
     if(pStorage->conversionBuffer != NULL) FREE(pStorage->conversionBuffer);

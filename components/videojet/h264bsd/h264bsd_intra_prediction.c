@@ -567,6 +567,34 @@ void h264bsdGetNeighbourPels(image_t *image, u8 *above, u8 *left, u32 mbNum)
     row = mbNum / width;
     col = mbNum - row * width;
 
+    /* in-loop deblock: the picture may be filtered here already, the
+     * unfiltered pixels were saved (h264bsdFilterPicture) */
+    if (image->vjIlRows)
+    {
+        const u8 *ry = image->vjIlRows + col * 16;
+        const u8 *rcb = image->vjIlRows + width * 16 + 4 + col * 8;
+        const u8 *rcr = rcb + width * 8;
+        const u8 *l = image->vjIlLeft;
+
+        if (row)
+        {
+            above[0] = l[32];
+            for (i = 0; i < 20; i++)
+                above[1 + i] = ry[i];
+            above[21] = l[33];
+            above[30] = l[34];
+            for (i = 0; i < 8; i++)
+            {
+                above[22 + i] = rcb[i];
+                above[31 + i] = rcr[i];
+            }
+        }
+        if (col)
+            for (i = 0; i < 32; i++)
+                left[i] = l[i];
+        return;
+    }
+
     width *= 16;
     ptr = image->data + row * 16 * width  + col * 16;
 

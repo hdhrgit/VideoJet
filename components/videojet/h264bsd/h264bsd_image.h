@@ -52,6 +52,14 @@ typedef struct
     u8 *luma;
     u8 *cb;
     u8 *cr;
+    /* VideoJet: while the in-loop deblock runs (storage_t vjIlOn), the
+     * unfiltered pixels intra prediction reads, else NULL: for each MB column
+     * the bottom rows (16 luma, then 8 Cb, 8 Cr per column, each plane's
+     * row contiguous, with 4 bytes of slack after luma), the left MB's right
+     * column (16 + 8 + 8) and the top-left corner (3), see
+     * h264bsdGetNeighbourPels */
+    u8 *vjIlRows;
+    u8 *vjIlLeft;
 } image_t;
 
 /*------------------------------------------------------------------------------

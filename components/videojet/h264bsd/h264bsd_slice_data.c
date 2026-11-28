@@ -628,6 +628,50 @@ static void ParseEnd(vjParse_t *p)
 #endif
 }
 
+#ifndef VJ_DEBLOCK_WORKER
+/* In-loop deblock (h264bsdFilterPicture): macroblock m has just been decoded
+ * and its record made. Save what intra prediction of the macroblocks after it
+ * reads of it unfiltered (its bottom rows for the row below, its right
+ * column for m + 1, the corner of the row above for m + 1), then filter it */
+static void InloopMb(storage_t *pStorage, image_t *img, u32 m)
+{
+    u32 W = img->width, N = W * img->height, c = m % W, r = m / W, k;
+    u32 lw = W * 16, cw = W * 8;
+    u8 *rows = img->vjIlRows, *left = img->vjIlLeft;
+    u8 *y = img->data + r * 16 * lw + c * 16;
+    u8 *cb = img->data + N * 256 + r * 8 * cw + c * 8, *cr = cb + N * 64;
+    u8 *ry = rows + c * 16, *rcb = rows + lw + 4 + c * 8, *rcr = rcb + cw;
+    const deblockRec_t *rec = pStorage->vjRec + m;
+    u32 *d;
+    const u32 *s;
+
+    /* the corners of m + 1: the bottom-right pixels of the MB above m */
+    left[32] = ry[15];
+    left[33] = rcb[7];
+    left[34] = rcr[7];
+    d = (u32*)ry;
+    s = (const u32*)(y + 15 * lw);
+    d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = s[3];
+    d = (u32*)rcb;
+    s = (const u32*)(cb + 7 * cw);
+    d[0] = s[0]; d[1] = s[1];
+    d = (u32*)rcr;
+    s = (const u32*)(cr + 7 * cw);
+    d[0] = s[0]; d[1] = s[1];
+    for (k = 0; k < 16; k++)
+        left[k] = y[k * lw + 15];
+    for (k = 0; k < 8; k++)
+    {
+        left[16 + k] = cb[k * cw + 7];
+        left[24 + k] = cr[k * cw + 7];
+    }
+    if (rec->bs[0] | rec->bs[1])
+        h264bsdFilterPicture(img, pStorage->mb, pStorage->picSliceBase,
+            pStorage->dpb->vjChanged, pStorage->vjRec, HANTRO_TRUE, m, m + 1);
+    pStorage->vjIlNext = m + 1;
+}
+#endif
+
 /*------------------------------------------------------------------------------
 
    5.0c Function name: DecodeSkipRun
@@ -737,10 +781,16 @@ static u32 DecodeSkipRun(storage_t *pStorage, image_t *currImage,
 #ifdef VJ_DEBLOCK_WORKER
             if (pStorage->vjRecNext == pStorage->vjDbwRowEnd)
                 pStorage->vjDbwRowEnd = h264bsdDbwRowEnd(pStorage->vjDbw);
+#else
+            if (pStorage->vjIlOn)
+                InloopMb(pStorage, currImage, addr);
 #endif
         }
         else
+        {
             pStorage->vjRecNext = VJ_REC_OFF;
+            pStorage->vjIlOn = HANTRO_FALSE;
+        }
     }
 
     /* the image's macroblock pointers end where the generic loop leaves them */
@@ -952,10 +1002,16 @@ static u32 DecodeSliceLoop(strmData_t *pStrmData, storage_t *pStorage,
             /* a row is complete: the deblock worker may filter those behind it */
             if (pStorage->vjRecNext == pStorage->vjDbwRowEnd)
                 pStorage->vjDbwRowEnd = h264bsdDbwRowEnd(pStorage->vjDbw);
+#else
+            if (pStorage->vjIlOn)
+                InloopMb(pStorage, currImage, currMbAddr);
 #endif
         }
         else
+        {
             pStorage->vjRecNext = VJ_REC_OFF;
+            pStorage->vjIlOn = HANTRO_FALSE;
+        }
 
         /* increment macroblock count only for macroblocks that were decoded
          * for the first time (redundant slices) */
