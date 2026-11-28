@@ -20,5 +20,19 @@ entries:
         h264bsd_dpb:h264bsdHoldRelease (default)
         h264bsd_decoder:h264bsdShutdown (default)
         videojet:vj_decoder_set_hold (default)
+        # The deblock pass at the end of the picture: a loop over the picture that keeps its code in the I-cache, and
+        # with the PIE kernels its time goes to PSRAM traffic, not code fetch. The deblock records, made per MB while
+        # decoding, stay in internal RAM.
+        h264bsd_deblocking:h264bsdFilterPicture (default)
+        h264bsd_deblocking:FilterVerLumaEdge (default)
+        h264bsd_deblocking:FilterHorLumaEdge (default)
+        h264bsd_deblocking:FilterHorLuma (default)
+        h264bsd_deblocking:FilterVerChromaEdge (default)
+        h264bsd_deblocking:FilterHorChromaEdge (default)
+        h264bsd_deblocking:FilterHorChroma (default)
+        h264bsd_deblocking:FilterLuma (default)
+        h264bsd_deblocking:FilterChroma (default)
+        h264bsd_deblocking:GetEdgeThresholds (default)
+        vj_db_pie (default)
     else:
         * (default)
