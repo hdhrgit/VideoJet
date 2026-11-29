@@ -238,3 +238,23 @@ Every change made for VideoJet is listed here, newest last.
 - Warnings under ESP-IDF's `-Wall`: in `h264bsdDecodePicOrderCnt` (`h264bsd_pic_order_cnt.c`), `picOrderCntCycleCnt` and
   `frameNumInPicOrderCntCycle` start at 0 (every read was already after a write), and the unused `fp` in
   `h264bsdFillBlock` (`h264bsd_reconstruct.c`) is gone with its commented-out calls (the fill functions are called directly).
+- Deblocking speed (`h264bsd_deblocking.c/h`, `h264bsd_decoder.c`, `h264bsd_slice_data.c`, `h264bsd_storage.c/h`,
+  `h264bsd_image.h`, `h264bsd_intra_prediction.c`, `h264bsd_conceal.c`; kernels in VideoJet's own `src/vj_db_pie.S/.h`;
+  `components/videojet/linker.lf`).
+  - PIE loop filter (`CONFIG_VJ_PIE`): `FilterLuma` and `FilterChroma` hand each edge to `vj_pie_db_luma_h`, `_luma_h4`,
+    `_chroma_h` or `_chroma_h4` (normal and bS 4 filters of one horizontal edge, luma 16 pixels across, both chroma planes
+    8 across, on samples centred to s8). Vertical edges go through `vj_pie_db_tr_in` / `_tr_out`, which transpose 16 rows
+    of 8 bytes into an aligned buffer and back: all four luma edges of an MB (columns -8..15) and both chroma edges in one
+    round trip. An MB's vertical edges are filtered before its horizontal ones, the standard's order, which the C loop
+    interleaves by block rows. Edges with alpha above 127 (the s8 differences are exact only up to there), with bS 4 on
+    part of an edge, or with misaligned rows use the C filters, as does every host build.
+  - The pass at the end of the picture (`h264bsdFilterPicture` and the filters) runs from flash (`linker.lf`, symbol
+    entries, and the `vj_db_pie` object); the deblock records, made while decoding, stay in internal RAM.
+  - In-loop deblock (no `VJ_DEBLOCK_WORKER`): `h264bsdFilterPicture` takes an MB range, and the decoder filters each MB of
+    a P picture right after decoding it (`InloopMb` in `h264bsd_slice_data.c`, `storage_t.vjIlOn` / `vjIlNext`), first
+    saving its unfiltered bottom rows and right column (`vjIlRows`, 32 B per MB column in PSRAM; `vjIlLeft`). While it is
+    on, `h264bsdGetNeighbourPels` reads intra neighbours from those copies (`image_t.vjIlRows` / `vjIlLeft`). It is on
+    only for a P slice that starts the picture and is the only slice in its access unit (`VjMoreSlices` in
+    `h264bsd_decoder.c`), with one slice group, no redundant slices, reference 0 present and deblocking not disabled:
+    concealment then conceals P MBs from reference 0 and reads nothing of the picture, and after an error in that slice
+    the pass filters from MB 0 again. The argument is in the description of `h264bsdFilterPicture`.
