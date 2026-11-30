@@ -10,16 +10,19 @@ entries:
         h264bsd_vui (default)
         # NAL extraction: once per NAL (one call per slice), its word loop runs from the I-cache. The internal RAM budget (R12).
         h264bsd_byte_stream (default)
-        # DPB set-up and teardown (once per SPS activation, reset or destroy) and hold (vj_decoder_set_hold: once per
-        # decoder, per frame returned, per non-reference frame, per reset), so that hold costs no internal RAM.
+        # DPB set-up and teardown (once per SPS activation, reset or destroy) and hold (vj_decoder_set_hold_frames: once
+        # per decoder, per frame returned, per picture started, per reset), so that hold costs no internal RAM.
+        h264bsd_dpb:HeldEntry (default)
         h264bsd_dpb:h264bsdInitDpb (default)
         h264bsd_dpb:h264bsdResetDpb (default)
         h264bsd_dpb:h264bsdFreeDpb (default)
         h264bsd_dpb:h264bsdHoldSwap (default)
         h264bsd_dpb:h264bsdHoldFrame (default)
         h264bsd_dpb:h264bsdHoldRelease (default)
+        h264bsd_dpb:h264bsdHoldClear (default)
         h264bsd_decoder:h264bsdShutdown (default)
         videojet:vj_decoder_set_hold (default)
+        videojet:vj_decoder_set_hold_frames (default)
         # The deblock pass at the end of the picture: a loop over the picture that keeps its code in the I-cache, and
         # with the PIE kernels its time goes to PSRAM traffic, not code fetch. The deblock records, made per MB while
         # decoding, stay in internal RAM.

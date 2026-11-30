@@ -8,8 +8,8 @@
  * VJ_ERR_STREAM instead. No decode work is left running when any call returns. Pictures come out in decode
  * order (no output reordering), which is display order for baseline streams that never reorder.
  * Byte-stream sources split their buffer with vj_au_length(). One decoder per task: calls on one decoder must not
- * overlap. Frame buffers live in PSRAM (about 1.5 x width x height bytes each, refs + 1 of them, refs + 2 with
- * vj_decoder_set_hold()). */
+ * overlap. Frame buffers live in PSRAM (about 1.5 x width x height bytes each, refs + 1 of them, refs + 1 + n with
+ * vj_decoder_set_hold_frames(n)). */
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -32,7 +32,8 @@ typedef enum {
 
 typedef struct {
     const uint8_t *y, *u, *v;   /* I420 planes, valid until the next vj_decode_au() or vj_decoder_destroy(); with hold
-                                 * on, until the next VJ_FRAME has been returned (vj_decoder_set_hold()) */
+                                 * on, until the next VJ_FRAME has been returned, or the n-th next with
+                                 * vj_decoder_set_hold_frames(n) */
     uint16_t y_stride, uv_stride;
     uint16_t width, height;     /* coded size, multiples of 16 */
     uint16_t crop_x, crop_y, crop_w, crop_h; /* the picture to show (SPS cropping), else the whole frame */
@@ -69,6 +70,15 @@ void vj_decoder_destroy(vj_decoder_t *dec);
  * Call it after vj_decoder_create() and before the first vj_decode_au() on dec. Returns true when applied, false (and
  * changes nothing) for a NULL dec or once vj_decode_au() has been called on dec, whatever that call returned. */
 bool vj_decoder_set_hold(vj_decoder_t *dec, bool on);
+
+/* Hold for n frames: vj_decoder_set_hold() (which is n = 1, or 0 for off) with the last n frames returned kept, each
+ * valid and unchanged through every later vj_decode_au() call up to and including the one that returns the n-th
+ * VJ_FRAME after it (and until vj_decoder_destroy() if fewer come). A consumer with a queue of n decoded frames can then
+ * show them straight from the decoder, without a copy. Cost: n more frame buffers in PSRAM, each with its frame's copy of
+ * changed_mb as with hold. Same rules and same output as hold; n from 0 to VJ_HOLD_FRAMES_MAX. Returns false
+ * (and changes nothing) for a NULL dec, an n over the maximum, or once vj_decode_au() has been called on dec. */
+#define VJ_HOLD_FRAMES_MAX 8
+bool vj_decoder_set_hold_frames(vj_decoder_t *dec, unsigned frames);
 
 /* Length of the first access unit at `data`: up to the next AU's start code, `len` for the last AU, 0 when `data`
  * holds no start code. Constrained baseline without arbitrary slice order or redundant pictures. */

@@ -13,7 +13,8 @@ real ESP32-S3 hardware. Every optimisation must keep every output frame bit-exac
 - API: the component is `components/videojet`; the vendored decoder is private (`h264bsd/`); consumers see
   `include/videojet.h` only. `vj_decode_au(dec, au, len, &frame)` takes **one** Annex-B access unit and returns one I420
   picture; `vj_au_length()` splits a byte stream into AUs. `vj_decoder_set_hold` (opt-in) keeps a returned frame valid
-  until the call after the next VJ_FRAME, for one extra reference-frame buffer (589,828 B at 800×480).
+  until the call after the next VJ_FRAME, for one extra reference-frame buffer (589,828 B at 800×480);
+  `vj_decoder_set_hold_frames(dec, n)` keeps the last n, for n extra buffers.
   `CONFIG_VJ_WORKER_PRIORITY` sets the worker task priority for consumers that share its core.
   Consumer guide: `components/videojet/README.md`.
 - Licence: VideoJet's own code is Apache-2.0 (`LICENSE`). The decoder core is h264bsd (Android's Hantro baseline decoder,

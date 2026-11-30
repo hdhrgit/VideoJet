@@ -35,7 +35,7 @@ $(B)/test_api: test_api.c $(LIB_SRC) $(LIB_HDR) $(HASH) | $(B)
 	$(CC) $(CFLAGS) $(VJF) $(INC) $(LIB_INC) -o $@ test_api.c $(LIB_SRC)
 
 # vj_decoder_set_hold: hold off and hold on in lockstep over every stream (repo, vectors, crafted), clean and damaged, and
-# across picture-size changes. --wrap=malloc: allocations over 8 MB fail (a damaged SPS can ask for gigabytes).
+# across picture-size changes; check-one runs it holding one frame and five (HOLD_FRAMES). --wrap=malloc: allocations over 8 MB fail (a damaged SPS can ask for gigabytes).
 $(B)/test_hold: test_hold.c $(LIB_SRC) $(LIB_HDR) $(HASH) | $(B)
 	$(CC) $(CFLAGS) $(VJF) $(INC) $(LIB_INC) -Wl,--wrap=malloc -o $@ test_hold.c $(LIB_SRC)
 
@@ -106,6 +106,7 @@ check:
 check-one: all $(B)/crafted/.stamp
 	@$(B)/test_api ../streams vectors
 	@$(B)/test_hold ../streams vectors $(B)/crafted
+	@HOLD_FRAMES=5 $(B)/test_hold ../streams vectors $(B)/crafted
 	@$(B)/test_mc
 	@$(B)/test_cavlc
 	@$(B)/test_nbr

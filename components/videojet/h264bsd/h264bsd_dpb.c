@@ -116,6 +116,17 @@ static u32 OutputPicture(dpbStorage_t *dpb);
 
 static void ShellSort(dpbPicture_t *pPic, u32 num);
 
+/* Hold: the vjHeld entry that is data, VJ_HOLD_MAX if none (or data NULL) */
+static u32 HeldEntry(const dpbStorage_t *dpb, const u8 *data)
+{
+    u32 i;
+
+    for (i = 0; data && i < dpb->vjHold; i++)
+        if (dpb->vjHeld[i] == data)
+            return i;
+    return VJ_HOLD_MAX;
+}
+
 /*------------------------------------------------------------------------------
 
     Function: ComparePictures
@@ -888,7 +899,7 @@ u8* h264bsdAllocateDpbImage(dpbStorage_t *dpb)
     ASSERT(dpb->fullness <=  dpb->dpbSize);
 
     dpb->currentOut = dpb->buffer + dpb->dpbSize;
-    if (dpb->currentOut->data == dpb->vjHeld) /* hold, never NULL here */
+    if (dpb->vjHold)
         h264bsdHoldSwap(dpb);
 
     /* a new picture: every MB changed until a pure copy shows otherwise */
@@ -1017,8 +1028,8 @@ u32 h264bsdInitDpb(
     dpb->numRefFrames        = 0;
     dpb->prevRefFrameNum     = 0;
 
-    /* hold: the spare buffer[dpbSize + 1] fits in the 17 entries unless
-     * dpbSize is 16 */
+    /* hold: the spares buffer[dpbSize + 1 ...] fit in the 17 entries unless
+     * dpbSize + vjHold is over 16 */
     n = MAX(MAX_NUM_REF_IDX_L0_ACTIVE + 1, dpb->dpbSize + 1 + dpb->vjHold);
     ALLOCATE(dpb->buffer, n, dpbPicture_t);
     if (dpb->buffer == NULL)
@@ -1034,7 +1045,7 @@ u32 h264bsdInitDpb(
          * so this slack is load-bearing even without OpenMAX DL. With hold, the
          * frame's changed_mb copy follows the slack: one byte per MB */
         ALLOCATE(dpb->buffer[i].pAllocatedData,
-            (picSizeInMbs*(384 + dpb->vjHold) + 32+15), u8);
+            (picSizeInMbs*(384 + (dpb->vjHold != 0)) + 32+15), u8);
         if (dpb->buffer[i].pAllocatedData == NULL)
             return(MEMORY_ALLOCATION_ERROR);
 
@@ -1562,10 +1573,14 @@ void h264bsdFreeDpb(dpbStorage_t *dpb)
     {
         for (i = 0; i < dpb->dpbSize+1+dpb->vjHold; i++)
         {
-            /* hold: a reset spares the frame returned last (videojet.c
-             * frees it). An older orphan is vjHeld itself, in no DPB */
-            if (dpb->vjHeld && dpb->buffer[i].data == dpb->vjHeld)
-                dpb->vjOrphan = dpb->buffer[i].pAllocatedData;
+            /* hold: a reset spares the frames held (videojet.c frees
+             * them). An older orphan is held itself, in no DPB. By the
+             * allocation, which data may not follow (SetPicNums' gap path
+             * trades data alone) */
+            u32 k = HeldEntry(dpb, ALIGN(dpb->buffer[i].pAllocatedData, 16));
+
+            if (k < dpb->vjHold)
+                dpb->vjOrphan[k] = dpb->buffer[i].pAllocatedData;
             else
                 FREE(dpb->buffer[i].pAllocatedData);
         }
@@ -1627,44 +1642,71 @@ void h264bsdRecordChanges(dpbStorage_t *dpb, u32 numConcealedMbs)
     Function: h264bsdHoldSwap
 
         Functional description:
-            Hold (vj_decoder_set_hold): the slot a new picture is decoded
-            into, buffer[dpbSize], holds the frame returned last, which the
-            consumer may still read. Trade it for the spare,
-            buffer[dpbSize + 1]. Both are UNUSED and not to be displayed
-            (the sort leaves the unused at the end; the spare is never
-            sorted, marked or listed), and data, pAllocatedData and
-            vjFrameIdx move together, so skip elision still knows which
-            picture each buffer holds. The spare is never vjHeld: vjHeld
-            was just in the slot.
+            Hold (vj_decoder_set_hold_frames): the slot a new picture is
+            decoded into, buffer[dpbSize], may hold a frame returned lately,
+            which the consumer may still read. Then trade it for a spare,
+            buffer[dpbSize + 1 ...], that holds none: the slot and the vjHold
+            spares are vjHold + 1 buffers, at most vjHold of them held. All of
+            them are UNUSED and not to be displayed (the sort leaves the unused
+            at the end; the spares are never sorted, marked or listed), and
+            data, pAllocatedData and vjFrameIdx move together, so skip elision
+            still knows which picture each buffer holds.
 
 ------------------------------------------------------------------------------*/
 
 void h264bsdHoldSwap(dpbStorage_t *dpb)
 {
-    dpbPicture_t *p = dpb->buffer + dpb->dpbSize, t = p[0];
+    dpbPicture_t *p = dpb->buffer + dpb->dpbSize, t;
+    u32 i;
 
-    p[0] = p[1];
-    p[1] = t;
+    if (HeldEntry(dpb, p[0].data) == VJ_HOLD_MAX)
+        return;
+    for (i = 1; i <= dpb->vjHold; i++)
+        if (HeldEntry(dpb, p[i].data) == VJ_HOLD_MAX)
+            break;
+    ASSERT(i <= dpb->vjHold);
+    t = p[0];
+    p[0] = p[i];
+    p[i] = t;
 }
 
-/* Hold: videojet.c returns pic now, so it is held from here on. It gets its
- * own copy of changed_mb, after its slack (h264bsdInitDpb), which no later
- * picture writes. Returns the copy */
+/* Hold: videojet.c returns pic now, so it is held from here on, in place of
+ * the oldest of the frames held. It gets its own copy of changed_mb, after
+ * its slack (h264bsdInitDpb), which no later picture writes. The oldest one's
+ * orphan, if a reset spared it, is freed at the start of the next call.
+ * Returns the copy */
 u8 *h264bsdHoldFrame(dpbStorage_t *dpb, u8 *pic)
 {
     u8 *changed = pic + dpb->vjMbs * 384 + 32;
+    u32 k = dpb->vjHeldNext;
 
     memcpy(changed, dpb->vjChanged, dpb->vjMbs);
-    dpb->vjHeld = pic;
+    ASSERT(!dpb->vjFree);
+    dpb->vjFree = dpb->vjOrphan[k];
+    dpb->vjOrphan[k] = NULL;
+    dpb->vjHeld[k] = pic;
+    dpb->vjHeldNext = (u8)((k + 1) % dpb->vjHold);
     return changed;
 }
 
-/* Hold, at the start of a call: the frame a reset spared (h264bsdFreeDpb) is
- * freed once a later one was returned */
+/* Hold, at the start of a call: the orphan the frame returned last let go
+ * (h264bsdHoldFrame) */
 void h264bsdHoldRelease(dpbStorage_t *dpb)
 {
-    if (ALIGN(dpb->vjOrphan, 16) != dpb->vjHeld)
-        FREE(dpb->vjOrphan);
+    FREE(dpb->vjFree);
+}
+
+/* Hold: forget every frame held, and free the orphans (shutdown) */
+void h264bsdHoldClear(dpbStorage_t *dpb)
+{
+    u32 i;
+
+    for (i = 0; i < VJ_HOLD_MAX; i++)
+    {
+        dpb->vjHeld[i] = NULL;
+        FREE(dpb->vjOrphan[i]);
+    }
+    FREE(dpb->vjFree);
 }
 
 /*------------------------------------------------------------------------------

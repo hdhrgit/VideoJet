@@ -59,6 +59,11 @@ that returns the next `VJ_FRAME`, whatever the calls in between return. So wait 
 returns `VJ_NO_FRAME` or an error needs no wait. Section 5 has the details and the exceptions; the cost is one more frame
 buffer in PSRAM (section 3) and one copy of `changed_mb` into PSRAM per frame.
 
+A consumer that queues decoded frames (to show them later, on time) can keep the last n of them instead, with
+`vj_decoder_set_hold_frames(dec, n)`: a frame then stays as it is until the decoder has returned n more, so a queue of up
+to n frames can be shown straight from the decoder's buffers, without copying each frame out. It costs n more frame
+buffers.
+
 ## 3. Requirements
 - PSRAM in the heap: `CONFIG_SPIRAM=y` with `CONFIG_SPIRAM_USE_MALLOC` (the default) or `CONFIG_SPIRAM_USE_CAPS_ALLOC`.
   `CONFIG_SPIRAM_USE_MEMMAP` leaves the library no PSRAM to allocate from, so the frames fail with `VJ_ERR_NOMEM`.
@@ -203,7 +208,9 @@ throughput from 53.18 to 56.12 fps, with 661 to 679 B less internal RAM.
 - `f.y`, `f.u` and `f.v` are valid until the next `vj_decode_au()` or `vj_decoder_destroy()`, longer with hold:
 - **Hold** (`vj_decoder_set_hold(dec, true)`, off by default). Call it after `vj_decoder_create()` and before the first
   `vj_decode_au()` on `dec`; it returns false and changes nothing for a NULL decoder or once `vj_decode_au()` has been
-  called on it, whatever that call returned.
+  called on it, whatever that call returned. `vj_decoder_set_hold_frames(dec, n)` holds the last n frames returned (n = 1
+  is hold, 0 off, at most `VJ_HOLD_FRAMES_MAX`, 8): everything below holds for each of them with "the next `VJ_FRAME`"
+  read as "the n-th next", and with n frame buffers more instead of one (`changed_mb` stays one copy per frame buffer).
   - Guarantee: the planes and `changed_mb` of a frame returned with `VJ_FRAME` stay valid and unchanged through every later
     `vj_decode_au()` call up to and including the one that returns the next `VJ_FRAME`, whatever the calls in between
     return (`VJ_NO_FRAME`, `VJ_ERR_*`, a new SPS with another picture size), and until `vj_decoder_destroy()` if no other

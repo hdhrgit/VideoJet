@@ -10,6 +10,8 @@
 #include "h264bsd_util.h"
 #include "vj_prof.h"
 
+_Static_assert(VJ_HOLD_FRAMES_MAX == VJ_HOLD_MAX, "videojet.h and h264bsd_dpb.h agree on hold's limit");
+
 #define S(dec) ((storage_t *)(void *)(dec))
 
 #if defined(ESP_PLATFORM) && defined(CONFIG_VJ_DCACHE_AUTOLOAD)
@@ -60,8 +62,8 @@ static void autoload_arm(const storage_t *s)
         al_span(&lo, &hi, s->mb, mbs * sizeof *s->mb);
         al_span(&lo, &hi, s->sliceGroupMap, mbs * sizeof *s->sliceGroupMap);
         al_span(&lo, &hi, d->vjLastChanged, mbs * sizeof *d->vjLastChanged);
-        for (u32 i = 0; i <= d->dpbSize + d->vjHold; i++) /* h264bsdInitDpb: dpbSize + 1 pictures (+ 1 with hold) */
-            al_span(&lo, &hi, d->buffer[i].data, mbs * (384 + d->vjHold)); /* of 384 B per MB, + 1 with hold */
+        for (u32 i = 0; i <= d->dpbSize + d->vjHold; i++) /* h264bsdInitDpb: dpbSize + 1 pictures (+ vjHold) */
+            al_span(&lo, &hi, d->buffer[i].data, mbs * (384 + (d->vjHold != 0))); /* of 384 B per MB, + 1 with hold */
     }
     if (hi > lo) {
         lo &= ~(uintptr_t)(AL_LINE - 1);
@@ -110,12 +112,17 @@ void vj_decoder_destroy(vj_decoder_t *dec)
     h264bsdFree(S(dec));
 }
 
+bool vj_decoder_set_hold_frames(vj_decoder_t *dec, unsigned frames)
+{
+    if (!dec || S(dec)->dpb->vjLocked || frames > VJ_HOLD_FRAMES_MAX)
+        return false;
+    S(dec)->dpb->vjHold = (u8)frames;
+    return true;
+}
+
 bool vj_decoder_set_hold(vj_decoder_t *dec, bool on)
 {
-    if (!dec || S(dec)->dpb->vjLocked)
-        return false;
-    S(dec)->dpb->vjHold = on;
-    return true;
+    return vj_decoder_set_hold_frames(dec, on ? 1 : 0);
 }
 
 /* Fill *f for the picture just decoded. 0 when the frame cannot be described (its fields are 16 bit). */
@@ -158,7 +165,7 @@ static vj_status_t decode_au(vj_decoder_t *dec, uint8_t *au, size_t len, vj_fram
     storage_t *s = S(dec);
     dpbStorage_t *d = s->dpb;
     autoload_arm(s);
-    if (d->vjOrphan) /* hold: a frame a DPB reset spared */
+    if (d->vjFree) /* hold: a frame a DPB reset spared, no longer held */
         h264bsdHoldRelease(d);
     s->prevBufNotFinished = HANTRO_FALSE; /* a call never continues the last: no stale "resume at this pointer" */
     u8 *p = au;
